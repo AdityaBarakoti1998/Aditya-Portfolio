@@ -1,9 +1,9 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
 import { PROFILE } from '../src/data/profile.ts';
 import { SKILL_CATEGORIES } from '../src/data/skills.ts';
 import { PROJECTS } from '../src/data/projects.ts';
+
+const { Pool } = pg;
 
 const VALID_SECTIONS = new Set(['profile', 'skills', 'projects']);
 
@@ -15,86 +15,101 @@ function getInitialSeeds() {
   };
 }
 
-export function createDatabase(dbPath) {
-  const resolvedPath =
-    dbPath || path.resolve(process.cwd(), 'server/data/portfolio.db');
-
-  if (resolvedPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  }
-
-  const db = new DatabaseSync(resolvedPath);
-  db.exec('PRAGMA journal_mode = WAL;');
-
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS portfolio_sections (
-      section_key TEXT PRIMARY KEY,
-      data TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+function shouldUseSsl(connectionString) {
+  try {
+    const parsed = new URL(connectionString);
+    return (
+      parsed.hostname !== 'localhost' &&
+      parsed.hostname !== '127.0.0.1'
     );
-  `);
+  } catch {
+    return true;
+  }
+}
 
-  const seeds = getInitialSeeds();
-  const checkStmt = db.prepare(
-    'SELECT section_key FROM portfolio_sections WHERE section_key = ?'
-  );
-  const insertStmt = db.prepare(
-    'INSERT INTO portfolio_sections (section_key, data, updated_at) VALUES (?, ?, ?)'
-  );
-
-  const now = new Date().toISOString();
-  for (const [key, value] of Object.entries(seeds)) {
-    const existing = checkStmt.get(key);
-    if (!existing) {
-      insertStmt.run(key, JSON.stringify(value), now);
-    }
+export function createDatabase(connectionString = process.env.DATABASE_URL) {
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is not configured.');
   }
 
-  const getSectionStmt = db.prepare(
-    'SELECT data, updated_at FROM portfolio_sections WHERE section_key = ?'
-  );
-  const getAllStmt = db.prepare(
-    'SELECT section_key, data, updated_at FROM portfolio_sections'
-  );
-  const upsertStmt = db.prepare(`
-    INSERT INTO portfolio_sections (section_key, data, updated_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(section_key) DO UPDATE SET
-      data = excluded.data,
-      updated_at = excluded.updated_at
-  `);
+  const pool = new Pool({
+    connectionString,
+    ssl: shouldUseSsl(connectionString)
+      ? { rejectUnauthorized: false }
+      : false,
+    max: 5,
+    connectionTimeoutMillis: 10000,
+  });
+
+  const ready = (async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.portfolio_sections (
+        section_key TEXT PRIMARY KEY
+          CHECK (section_key IN ('profile', 'skills', 'projects')),
+        data JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+
+    const seeds = getInitialSeeds();
+    for (const [key, value] of Object.entries(seeds)) {
+      await pool.query(
+        `INSERT INTO public.portfolio_sections (section_key, data, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (section_key) DO NOTHING`,
+        [key, JSON.stringify(value)]
+      );
+    }
+  })();
 
   return {
+    ready,
+
     isValidSection(section) {
       return VALID_SECTIONS.has(section);
     },
 
-    getSection(section) {
+    async getSection(section) {
       if (!VALID_SECTIONS.has(section)) return null;
-      const row = getSectionStmt.get(section);
-      return row ? JSON.parse(row.data) : null;
+      await ready;
+      const result = await pool.query(
+        'SELECT data FROM public.portfolio_sections WHERE section_key = $1',
+        [section]
+      );
+      return result.rows[0]?.data ?? null;
     },
 
-    getAllSections() {
-      const rows = getAllStmt.all();
-      const result = {};
-      for (const row of rows) {
-        result[row.section_key] = JSON.parse(row.data);
+    async getAllSections() {
+      await ready;
+      const result = await pool.query(
+        'SELECT section_key, data FROM public.portfolio_sections'
+      );
+      const sections = {};
+      for (const row of result.rows) {
+        sections[row.section_key] = row.data;
       }
-      return result;
+      return sections;
     },
 
-    saveSection(section, data) {
+    async saveSection(section, data) {
       if (!VALID_SECTIONS.has(section)) {
         throw new Error(`Invalid section: ${section}`);
       }
-      const timestamp = new Date().toISOString();
-      upsertStmt.run(section, JSON.stringify(data), timestamp);
+      await ready;
+      await pool.query(
+        `INSERT INTO public.portfolio_sections (section_key, data, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (section_key)
+         DO UPDATE SET
+           data = EXCLUDED.data,
+           updated_at = NOW()`,
+        [section, JSON.stringify(data)]
+      );
       return data;
     },
 
-    close() {
-      db.close();
+    async close() {
+      await pool.end();
     },
   };
 }

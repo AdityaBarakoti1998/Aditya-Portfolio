@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -7,7 +8,7 @@ import { createDatabase } from './db.js';
 import { createAuthHandlers } from './auth.js';
 import { createUploadManager, isValidSlug } from './upload.js';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 function validateSectionPayload(section, payload) {
   if (section === 'profile') {
@@ -63,12 +64,21 @@ function validateSectionPayload(section, payload) {
 
 export function createApp(options = {}) {
   const env = options.env || process.env;
-  const db = createDatabase(options.dbPath || env.DB_PATH);
+  const db = options.db || createDatabase(options.databaseUrl || env.DATABASE_URL);
   const auth = createAuthHandlers(env);
-  const uploads = createUploadManager(options.uploadsDir || env.UPLOADS_DIR);
+  const uploads =
+    options.uploads ||
+    createUploadManager({
+      env,
+      supabaseClient: options.supabaseClient,
+      supabaseUrl: options.supabaseUrl,
+      serviceRoleKey: options.serviceRoleKey,
+    });
 
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -79,20 +89,14 @@ export function createApp(options = {}) {
   app.use(cookieParser());
   app.use(express.json({ limit: '1mb' }));
 
-  app.use(
-    '/uploads',
-    express.static(uploads.uploadsRoot, {
-      fallthrough: false,
-      setHeaders: (res) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'public, max-age=3600');
-      },
-    })
-  );
-
   // Health & Auth
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  app.get('/api/health', async (_req, res, next) => {
+    try {
+      await db.ready;
+      res.json({ ok: true, storageConfigured: uploads.isConfigured });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/auth/csrf', auth.issueCsrfToken);
@@ -101,9 +105,13 @@ export function createApp(options = {}) {
   app.post('/api/auth/logout', auth.verifyCsrf, auth.logout);
 
   // Public Portfolio Read
-  app.get('/api/portfolio', (_req, res) => {
-    const sections = db.getAllSections();
-    res.json(sections);
+  app.get('/api/portfolio', async (_req, res, next) => {
+    try {
+      const sections = await db.getAllSections();
+      res.json(sections);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Admin Content Update
@@ -111,17 +119,21 @@ export function createApp(options = {}) {
     '/api/portfolio/:section',
     auth.verifyCsrf,
     auth.requireAdmin,
-    (req, res) => {
-      const { section } = req.params;
-      if (!db.isValidSection(section)) {
-        return res.status(404).json({ error: 'Unknown section' });
+    async (req, res, next) => {
+      try {
+        const { section } = req.params;
+        if (!db.isValidSection(section)) {
+          return res.status(404).json({ error: 'Unknown section' });
+        }
+        const validationError = validateSectionPayload(section, req.body);
+        if (validationError) {
+          return res.status(400).json({ error: validationError });
+        }
+        const saved = await db.saveSection(section, req.body);
+        return res.json({ section, data: saved });
+      } catch (err) {
+        return next(err);
       }
-      const validationError = validateSectionPayload(section, req.body);
-      if (validationError) {
-        return res.status(400).json({ error: validationError });
-      }
-      const saved = db.saveSection(section, req.body);
-      return res.json({ section, data: saved });
     }
   );
 
@@ -131,28 +143,28 @@ export function createApp(options = {}) {
     auth.verifyCsrf,
     auth.requireAdmin,
     uploads.imageUpload.single('file'),
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
         const { slug } = req.params;
         if (!isValidSlug(slug)) {
           return res.status(400).json({ error: 'Invalid project slug' });
         }
-        const projects = db.getSection('projects') || [];
+        const projects = (await db.getSection('projects')) || [];
         const index = projects.findIndex((p) => p.slug === slug);
         if (index === -1) {
           return res.status(404).json({ error: 'Project not found' });
         }
 
-        const newUrl = uploads.saveValidatedImage(
+        const newUrl = await uploads.saveValidatedImage(
           req.file,
           'thumbnails',
           slug
         );
         const oldUrl = projects[index].thumbnailUrl;
         projects[index] = { ...projects[index], thumbnailUrl: newUrl };
-        db.saveSection('projects', projects);
+        await db.saveSection('projects', projects);
         if (oldUrl && oldUrl !== newUrl) {
-          uploads.deleteUploadedUrlIfManaged(oldUrl);
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
         }
         return res.json({ thumbnailUrl: newUrl, projects });
       } catch (err) {
@@ -165,26 +177,30 @@ export function createApp(options = {}) {
     '/api/upload/thumbnail/:slug',
     auth.verifyCsrf,
     auth.requireAdmin,
-    (req, res) => {
-      const { slug } = req.params;
-      if (!isValidSlug(slug)) {
-        return res.status(400).json({ error: 'Invalid project slug' });
-      }
-      const projects = db.getSection('projects') || [];
-      const index = projects.findIndex((p) => p.slug === slug);
-      if (index === -1) {
-        return res.status(404).json({ error: 'Project not found' });
-      }
+    async (req, res, next) => {
+      try {
+        const { slug } = req.params;
+        if (!isValidSlug(slug)) {
+          return res.status(400).json({ error: 'Invalid project slug' });
+        }
+        const projects = (await db.getSection('projects')) || [];
+        const index = projects.findIndex((p) => p.slug === slug);
+        if (index === -1) {
+          return res.status(404).json({ error: 'Project not found' });
+        }
 
-      const oldUrl = projects[index].thumbnailUrl;
-      const updatedProject = { ...projects[index] };
-      delete updatedProject.thumbnailUrl;
-      projects[index] = updatedProject;
-      db.saveSection('projects', projects);
-      if (oldUrl) {
-        uploads.deleteUploadedUrlIfManaged(oldUrl);
+        const oldUrl = projects[index].thumbnailUrl;
+        const updatedProject = { ...projects[index] };
+        delete updatedProject.thumbnailUrl;
+        projects[index] = updatedProject;
+        await db.saveSection('projects', projects);
+        if (oldUrl) {
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
+        }
+        return res.json({ projects });
+      } catch (err) {
+        return next(err);
       }
-      return res.json({ projects });
     }
   );
 
@@ -194,14 +210,14 @@ export function createApp(options = {}) {
     auth.verifyCsrf,
     auth.requireAdmin,
     uploads.imageUpload.single('file'),
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
         const { slug, slotIndex } = req.params;
         const idx = Number.parseInt(slotIndex, 10);
         if (!isValidSlug(slug) || Number.isNaN(idx) || idx < 0) {
           return res.status(400).json({ error: 'Invalid project or slot index' });
         }
-        const projects = db.getSection('projects') || [];
+        const projects = (await db.getSection('projects')) || [];
         const pIdx = projects.findIndex((p) => p.slug === slug);
         if (pIdx === -1) {
           return res.status(404).json({ error: 'Project not found' });
@@ -211,7 +227,7 @@ export function createApp(options = {}) {
           return res.status(404).json({ error: 'Screenshot slot not found' });
         }
 
-        const newUrl = uploads.saveValidatedImage(
+        const newUrl = await uploads.saveValidatedImage(
           req.file,
           'screenshots',
           `${slug}-shot-${idx}`
@@ -219,9 +235,9 @@ export function createApp(options = {}) {
         const oldUrl = shots[idx].imageUrl;
         shots[idx] = { ...shots[idx], imageUrl: newUrl };
         projects[pIdx] = { ...projects[pIdx], screenshots: shots };
-        db.saveSection('projects', projects);
+        await db.saveSection('projects', projects);
         if (oldUrl && oldUrl !== newUrl) {
-          uploads.deleteUploadedUrlIfManaged(oldUrl);
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
         }
         return res.json({ imageUrl: newUrl, projects });
       } catch (err) {
@@ -234,32 +250,36 @@ export function createApp(options = {}) {
     '/api/upload/screenshot/:slug/:slotIndex',
     auth.verifyCsrf,
     auth.requireAdmin,
-    (req, res) => {
-      const { slug, slotIndex } = req.params;
-      const idx = Number.parseInt(slotIndex, 10);
-      if (!isValidSlug(slug) || Number.isNaN(idx) || idx < 0) {
-        return res.status(400).json({ error: 'Invalid project or slot index' });
-      }
-      const projects = db.getSection('projects') || [];
-      const pIdx = projects.findIndex((p) => p.slug === slug);
-      if (pIdx === -1) {
-        return res.status(404).json({ error: 'Project not found' });
-      }
-      const shots = [...(projects[pIdx].screenshots || [])];
-      if (idx >= shots.length) {
-        return res.status(404).json({ error: 'Screenshot slot not found' });
-      }
+    async (req, res, next) => {
+      try {
+        const { slug, slotIndex } = req.params;
+        const idx = Number.parseInt(slotIndex, 10);
+        if (!isValidSlug(slug) || Number.isNaN(idx) || idx < 0) {
+          return res.status(400).json({ error: 'Invalid project or slot index' });
+        }
+        const projects = (await db.getSection('projects')) || [];
+        const pIdx = projects.findIndex((p) => p.slug === slug);
+        if (pIdx === -1) {
+          return res.status(404).json({ error: 'Project not found' });
+        }
+        const shots = [...(projects[pIdx].screenshots || [])];
+        if (idx >= shots.length) {
+          return res.status(404).json({ error: 'Screenshot slot not found' });
+        }
 
-      const oldUrl = shots[idx].imageUrl;
-      const cleanedShot = { ...shots[idx] };
-      delete cleanedShot.imageUrl;
-      shots[idx] = cleanedShot;
-      projects[pIdx] = { ...projects[pIdx], screenshots: shots };
-      db.saveSection('projects', projects);
-      if (oldUrl) {
-        uploads.deleteUploadedUrlIfManaged(oldUrl);
+        const oldUrl = shots[idx].imageUrl;
+        const cleanedShot = { ...shots[idx] };
+        delete cleanedShot.imageUrl;
+        shots[idx] = cleanedShot;
+        projects[pIdx] = { ...projects[pIdx], screenshots: shots };
+        await db.saveSection('projects', projects);
+        if (oldUrl) {
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
+        }
+        return res.json({ projects });
+      } catch (err) {
+        return next(err);
       }
-      return res.json({ projects });
     }
   );
 
@@ -269,13 +289,13 @@ export function createApp(options = {}) {
     auth.verifyCsrf,
     auth.requireAdmin,
     uploads.pdfUpload.single('file'),
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
-        const profile = db.getSection('profile');
+        const profile = await db.getSection('profile');
         if (!profile) {
           return res.status(404).json({ error: 'Profile not initialized' });
         }
-        const newUrl = uploads.saveValidatedPdf(req.file);
+        const newUrl = await uploads.saveValidatedPdf(req.file);
         const oldUrl = profile.contact?.resumePath;
         const updated = {
           ...profile,
@@ -285,9 +305,9 @@ export function createApp(options = {}) {
             resumeIsPlaceholder: false,
           },
         };
-        db.saveSection('profile', updated);
+        await db.saveSection('profile', updated);
         if (oldUrl && oldUrl !== newUrl) {
-          uploads.deleteUploadedUrlIfManaged(oldUrl);
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
         }
         return res.json({ resumePath: newUrl, profile: updated });
       } catch (err) {
@@ -300,27 +320,53 @@ export function createApp(options = {}) {
     '/api/upload/resume',
     auth.verifyCsrf,
     auth.requireAdmin,
-    (_req, res) => {
-      const profile = db.getSection('profile');
-      if (!profile) {
-        return res.status(404).json({ error: 'Profile not initialized' });
+    async (_req, res, next) => {
+      try {
+        const profile = await db.getSection('profile');
+        if (!profile) {
+          return res.status(404).json({ error: 'Profile not initialized' });
+        }
+        const oldUrl = profile.contact?.resumePath;
+        const updated = {
+          ...profile,
+          contact: {
+            ...profile.contact,
+            resumePath: '/Aditya_Barakoti_Resume.pdf',
+            resumeIsPlaceholder: true,
+          },
+        };
+        await db.saveSection('profile', updated);
+        if (oldUrl) {
+          await uploads.deleteUploadedUrlIfManaged(oldUrl);
+        }
+        return res.json({ profile: updated });
+      } catch (err) {
+        return next(err);
       }
-      const oldUrl = profile.contact?.resumePath;
-      const updated = {
-        ...profile,
-        contact: {
-          ...profile.contact,
-          resumePath: '/Aditya_Barakoti_Resume.pdf',
-          resumeIsPlaceholder: true,
-        },
-      };
-      db.saveSection('profile', updated);
-      if (oldUrl) {
-        uploads.deleteUploadedUrlIfManaged(oldUrl);
-      }
-      return res.json({ profile: updated });
     }
   );
+
+  // Ensure unknown /api routes always return JSON 404
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
+  // Serve built Vite SPA on the same origin when dist/ is present
+  const distDir = path.resolve(
+    options.distDir || path.resolve(process.cwd(), 'dist')
+  );
+  const indexHtmlPath = path.join(distDir, 'index.html');
+  if (fs.existsSync(indexHtmlPath)) {
+    app.use(
+      express.static(distDir, {
+        index: false,
+        maxAge: env.NODE_ENV === 'production' ? '1d' : 0,
+      })
+    );
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+      res.sendFile(indexHtmlPath);
+    });
+  }
 
   // Centralized error handler (including Multer file size errors)
   app.use((err, _req, res, _next) => {
@@ -342,16 +388,16 @@ const isMain =
 if (isMain) {
   const port = Number.parseInt(process.env.PORT || '5000', 10);
   const { app, db } = createApp();
-  const server = app.listen(port, '127.0.0.1', () => {
-    console.log(`Portfolio API listening on http://127.0.0.1:${port}`);
+  const server = app.listen(port, '0.0.0.0', () => {
+    console.log(`Portfolio server listening on http://0.0.0.0:${port}`);
   });
 
-  const shutdown = () => {
-    server.close(() => {
-      db.close();
+  const shutdown = async () => {
+    server.close(async () => {
+      await db.close();
       process.exit(0);
     });
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }

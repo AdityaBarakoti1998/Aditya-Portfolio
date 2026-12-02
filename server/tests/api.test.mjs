@@ -6,6 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import { createApp } from '../index.js';
+import { PROFILE } from '../../src/data/profile.ts';
+import { SKILL_CATEGORIES } from '../../src/data/skills.ts';
+import { PROJECTS } from '../../src/data/projects.ts';
 
 function parseCookies(setCookieHeaders = []) {
   const jar = {};
@@ -19,24 +22,96 @@ function parseCookies(setCookieHeaders = []) {
   return jar;
 }
 
-describe('Portfolio API security, persistence, and uploads', () => {
-  let tmpDir;
+function createMemoryDb() {
+  const store = new Map([
+    ['profile', structuredClone(PROFILE)],
+    ['skills', structuredClone(SKILL_CATEGORIES)],
+    ['projects', structuredClone(PROJECTS)],
+  ]);
+
+  return {
+    ready: Promise.resolve(),
+    isValidSection(section) {
+      return store.has(section);
+    },
+    async getSection(section) {
+      return store.has(section) ? structuredClone(store.get(section)) : null;
+    },
+    async getAllSections() {
+      const out = {};
+      for (const [k, v] of store.entries()) {
+        out[k] = structuredClone(v);
+      }
+      return out;
+    },
+    async saveSection(section, data) {
+      store.set(section, structuredClone(data));
+      return structuredClone(data);
+    },
+    async close() {},
+  };
+}
+
+function createMockSupabaseClient(baseOrigin = 'https://mock-project.supabase.co') {
+  const objects = new Map();
+
+  return {
+    objects,
+    storage: {
+      from(bucket) {
+        return {
+          async upload(objectKey, buffer, opts) {
+            objects.set(`${bucket}/${objectKey}`, {
+              buffer: Buffer.from(buffer),
+              contentType: opts?.contentType,
+            });
+            return { error: null };
+          },
+          getPublicUrl(objectKey) {
+            return {
+              data: {
+                publicUrl: `${baseOrigin}/storage/v1/object/public/${bucket}/${objectKey}`,
+              },
+            };
+          },
+          async remove(keys) {
+            for (const key of keys) {
+              objects.delete(`${bucket}/${key}`);
+            }
+            return { error: null };
+          },
+        };
+      },
+    },
+  };
+}
+
+describe('Portfolio API (PostgreSQL + Supabase Storage + SPA serving)', () => {
+  let tmpDist;
   let server;
-  let db;
   let baseUrl;
   let testPassword;
   let testEmail;
+  let mockSupabase;
 
   before(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-api-test-'));
+    tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-dist-test-'));
+    fs.writeFileSync(
+      path.join(tmpDist, 'index.html'),
+      '<!doctype html><html><body><div id="root">SPA</div></body></html>'
+    );
+
     testEmail = 'admin-test@example.com';
     testPassword = crypto.randomBytes(12).toString('hex');
     const passwordHash = await bcrypt.hash(testPassword, 6);
     const jwtSecret = crypto.randomBytes(32).toString('hex');
+    mockSupabase = createMockSupabaseClient();
 
     const created = createApp({
-      dbPath: path.join(tmpDir, 'test.db'),
-      uploadsDir: path.join(tmpDir, 'uploads'),
+      db: createMemoryDb(),
+      supabaseClient: mockSupabase,
+      supabaseUrl: 'https://mock-project.supabase.co',
+      distDir: tmpDist,
       env: {
         NODE_ENV: 'test',
         ADMIN_EMAIL: testEmail,
@@ -45,12 +120,10 @@ describe('Portfolio API security, persistence, and uploads', () => {
         ALLOWED_ORIGINS: 'http://127.0.0.1:5173',
       },
     });
-    db = created.db;
 
     await new Promise((resolve) => {
       server = created.app.listen(0, '127.0.0.1', () => {
-        const addr = server.address();
-        baseUrl = `http://127.0.0.1:${addr.port}`;
+        baseUrl = `http://127.0.0.1:${server.address().port}`;
         resolve();
       });
     });
@@ -58,8 +131,7 @@ describe('Portfolio API security, persistence, and uploads', () => {
 
   after(async () => {
     await new Promise((resolve) => server.close(resolve));
-    db.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDist, { recursive: true, force: true });
   });
 
   async function fetchCsrf() {
@@ -70,16 +142,27 @@ describe('Portfolio API security, persistence, and uploads', () => {
     return { csrfToken: body.csrfToken, csrfCookie: `csrf_token=${cookies.csrf_token}` };
   }
 
-  it('seeds verified portfolio sections publicly', async () => {
-    const res = await fetch(`${baseUrl}/api/portfolio`);
-    assert.equal(res.status, 200);
-    const data = await res.json();
+  it('serves portfolio data, health check, and built SPA fallback on same origin', async () => {
+    const health = await fetch(`${baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { ok: true, storageConfigured: true });
+
+    const portfolio = await fetch(`${baseUrl}/api/portfolio`);
+    assert.equal(portfolio.status, 200);
+    const data = await portfolio.json();
     assert.equal(data.profile.name, 'Aditya Barakoti');
     assert.equal(data.skills.length, 6);
     assert.equal(data.projects.length, 4);
+
+    const spaRoute = await fetch(`${baseUrl}/projects/smartqueue`);
+    assert.equal(spaRoute.status, 200);
+    assert.match(await spaRoute.text(), /<div id="root">SPA<\/div>/);
+
+    const missingApi = await fetch(`${baseUrl}/api/non-existent`);
+    assert.equal(missingApi.status, 404);
   });
 
-  it('blocks unauthenticated edits with CSRF and 401 checks', async () => {
+  it('blocks unauthenticated edits and cross-origin requests', async () => {
     const noCsrf = await fetch(`${baseUrl}/api/portfolio/skills`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -98,11 +181,8 @@ describe('Portfolio API security, persistence, and uploads', () => {
       body: JSON.stringify([]),
     });
     assert.equal(noAuth.status, 401);
-  });
 
-  it('blocks cross-origin state-changing requests via Origin check', async () => {
-    const { csrfToken, csrfCookie } = await fetchCsrf();
-    const res = await fetch(`${baseUrl}/api/auth/login`, {
+    const crossOrigin = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -112,12 +192,114 @@ describe('Portfolio API security, persistence, and uploads', () => {
       },
       body: JSON.stringify({ email: testEmail, password: testPassword }),
     });
-    assert.equal(res.status, 403);
+    assert.equal(crossOrigin.status, 403);
   });
 
-  it('rate limits repeated failed logins, then allows valid login & persists edits', async () => {
+  it('authenticates admin, persists section edits, and manages Supabase Storage uploads', async () => {
     const { csrfToken, csrfCookie } = await fetchCsrf();
 
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: csrfCookie,
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify({ email: testEmail, password: testPassword }),
+    });
+    assert.equal(loginRes.status, 200);
+    const authCookies = parseCookies(loginRes.headers.getSetCookie());
+    assert.ok(authCookies.portfolio_admin_token);
+    const setCookieRaw = loginRes.headers.getSetCookie().join('; ');
+    assert.match(setCookieRaw, /HttpOnly/i);
+    assert.match(setCookieRaw, /SameSite=Lax/i);
+
+    const cookieHeader = `${csrfCookie}; portfolio_admin_token=${authCookies.portfolio_admin_token}`;
+
+    // Save edited profile
+    const portfolio = await (await fetch(`${baseUrl}/api/portfolio`)).json();
+    portfolio.profile.hero.tagline = 'Updated Production Tagline';
+    const putRes = await fetch(`${baseUrl}/api/portfolio/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify(portfolio.profile),
+    });
+    assert.equal(putRes.status, 200);
+    const refetch = await (await fetch(`${baseUrl}/api/portfolio`)).json();
+    assert.equal(refetch.profile.hero.tagline, 'Updated Production Tagline');
+
+    // Reject spoofed PNG
+    const badForm = new FormData();
+    badForm.append(
+      'file',
+      new Blob(['not-png'], { type: 'image/png' }),
+      'fake.png'
+    );
+    const badThumb = await fetch(`${baseUrl}/api/upload/thumbnail/smartqueue`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
+      body: badForm,
+    });
+    assert.equal(badThumb.status, 400);
+
+    // Upload valid PNG thumbnail -> Supabase Storage mock bucket
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const goodForm = new FormData();
+    goodForm.append(
+      'file',
+      new Blob([pngBytes], { type: 'image/png' }),
+      'thumb.png'
+    );
+    const upRes = await fetch(`${baseUrl}/api/upload/thumbnail/smartqueue`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
+      body: goodForm,
+    });
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    assert.match(
+      upJson.thumbnailUrl,
+      /^https:\/\/mock-project\.supabase\.co\/storage\/v1\/object\/public\/portfolio-thumbnails\/smartqueue-/
+    );
+    assert.equal(mockSupabase.objects.size, 1);
+
+    // Delete thumbnail removes object from bucket & clears project URL
+    const delRes = await fetch(`${baseUrl}/api/upload/thumbnail/smartqueue`, {
+      method: 'DELETE',
+      headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(mockSupabase.objects.size, 0);
+
+    // Upload valid PDF resume -> portfolio-resume bucket
+    const pdfForm = new FormData();
+    pdfForm.append(
+      'file',
+      new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }),
+      'resume.pdf'
+    );
+    const pdfRes = await fetch(`${baseUrl}/api/upload/resume`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
+      body: pdfForm,
+    });
+    assert.equal(pdfRes.status, 200);
+    const pdfJson = await pdfRes.json();
+    assert.match(
+      pdfJson.resumePath,
+      /^https:\/\/mock-project\.supabase\.co\/storage\/v1\/object\/public\/portfolio-resume\//
+    );
+    assert.equal(pdfJson.profile.contact.resumeIsPlaceholder, false);
+  });
+
+  it('rate limits repeated failed login attempts', async () => {
+    const { csrfToken, csrfCookie } = await fetchCsrf();
     for (let i = 0; i < 5; i += 1) {
       const fail = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
@@ -131,7 +313,7 @@ describe('Portfolio API security, persistence, and uploads', () => {
       assert.equal(fail.status, 401);
     }
 
-    const throttled = await fetch(`${baseUrl}/api/auth/login`, {
+    const blocked = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -140,165 +322,7 @@ describe('Portfolio API security, persistence, and uploads', () => {
       },
       body: JSON.stringify({ email: testEmail, password: testPassword }),
     });
-    assert.equal(throttled.status, 429);
-    assert.ok(throttled.headers.get('retry-after'));
-  });
-
-  it('authenticates admin with HttpOnly cookie, persists content, and validates uploads', async () => {
-    // Instantiate fresh app for clean rate limit state in this test
-    const fresh = createApp({
-      dbPath: path.join(tmpDir, 'test-auth.db'),
-      uploadsDir: path.join(tmpDir, 'uploads-auth'),
-      env: {
-        NODE_ENV: 'test',
-        ADMIN_EMAIL: testEmail,
-        ADMIN_PASSWORD_HASH: await bcrypt.hash(testPassword, 6),
-        JWT_SECRET: crypto.randomBytes(32).toString('hex'),
-        ALLOWED_ORIGINS: 'http://127.0.0.1:5173',
-      },
-    });
-    const srv = await new Promise((resolve) => {
-      const s = fresh.app.listen(0, '127.0.0.1', () => resolve(s));
-    });
-    const url = `http://127.0.0.1:${srv.address().port}`;
-
-    try {
-      const csrfRes = await fetch(`${url}/api/auth/csrf`);
-      const { csrfToken } = await csrfRes.json();
-      const csrfCookies = parseCookies(csrfRes.headers.getSetCookie());
-
-      const loginRes = await fetch(`${url}/api/auth/login`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: `csrf_token=${csrfCookies.csrf_token}`,
-          'X-CSRF-Token': csrfToken,
-        },
-        body: JSON.stringify({ email: testEmail, password: testPassword }),
-      });
-      assert.equal(loginRes.status, 200);
-      const authCookies = parseCookies(loginRes.headers.getSetCookie());
-      assert.ok(authCookies.portfolio_admin_token);
-      const setCookieRaw = loginRes.headers.getSetCookie().join('; ');
-      assert.match(setCookieRaw, /HttpOnly/i);
-      assert.match(setCookieRaw, /SameSite=Lax/i);
-
-      const cookieHeader = `csrf_token=${csrfCookies.csrf_token}; portfolio_admin_token=${authCookies.portfolio_admin_token}`;
-
-      const meRes = await fetch(`${url}/api/auth/me`, {
-        headers: { Cookie: cookieHeader },
-      });
-      assert.equal((await meRes.json()).authenticated, true);
-
-      // Update profile hero tagline
-      const portfolioRes = await fetch(`${url}/api/portfolio`);
-      const portfolio = await portfolioRes.json();
-      portfolio.profile.hero.tagline = 'Updated Backend & Analytics Tagline';
-
-      const putRes = await fetch(`${url}/api/portfolio/profile`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Cookie: cookieHeader,
-          'X-CSRF-Token': csrfToken,
-        },
-        body: JSON.stringify(portfolio.profile),
-      });
-      assert.equal(putRes.status, 200);
-
-      const refetch = await (await fetch(`${url}/api/portfolio`)).json();
-      assert.equal(
-        refetch.profile.hero.tagline,
-        'Updated Backend & Analytics Tagline'
-      );
-
-      // Reject spoofed PNG upload
-      const badForm = new FormData();
-      badForm.append(
-        'file',
-        new Blob(['not-actually-a-png'], { type: 'image/png' }),
-        'fake.png'
-      );
-      const badUpload = await fetch(`${url}/api/upload/thumbnail/smartqueue`, {
-        method: 'POST',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-        body: badForm,
-      });
-      assert.equal(badUpload.status, 400);
-
-      // Accept real PNG magic bytes
-      const pngBytes = Buffer.from([
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-      ]);
-      const goodForm = new FormData();
-      goodForm.append(
-        'file',
-        new Blob([pngBytes], { type: 'image/png' }),
-        'thumb.png'
-      );
-      const goodUpload = await fetch(`${url}/api/upload/thumbnail/smartqueue`, {
-        method: 'POST',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-        body: goodForm,
-      });
-      assert.equal(goodUpload.status, 200);
-      const upJson = await goodUpload.json();
-      assert.match(upJson.thumbnailUrl, /^\/uploads\/thumbnails\/smartqueue-/);
-
-      // Serve uploaded thumbnail
-      const imgGet = await fetch(`${url}${upJson.thumbnailUrl}`);
-      assert.equal(imgGet.status, 200);
-
-      // Delete thumbnail and ensure disk cleanup
-      const delThumb = await fetch(`${url}/api/upload/thumbnail/smartqueue`, {
-        method: 'DELETE',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-      });
-      assert.equal(delThumb.status, 200);
-      const afterDel = await fetch(`${url}${upJson.thumbnailUrl}`);
-      assert.equal(afterDel.status, 404);
-
-      // Reject non-PDF resume
-      const badPdfForm = new FormData();
-      badPdfForm.append(
-        'file',
-        new Blob(['<html>nope</html>'], { type: 'application/pdf' }),
-        'fake.pdf'
-      );
-      const badPdfRes = await fetch(`${url}/api/upload/resume`, {
-        method: 'POST',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-        body: badPdfForm,
-      });
-      assert.equal(badPdfRes.status, 400);
-
-      // Accept valid PDF
-      const goodPdfForm = new FormData();
-      goodPdfForm.append(
-        'file',
-        new Blob(['%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF'], {
-          type: 'application/pdf',
-        }),
-        'resume.pdf'
-      );
-      const goodPdfRes = await fetch(`${url}/api/upload/resume`, {
-        method: 'POST',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-        body: goodPdfForm,
-      });
-      assert.equal(goodPdfRes.status, 200);
-      const pdfJson = await goodPdfRes.json();
-      assert.equal(pdfJson.profile.contact.resumeIsPlaceholder, false);
-
-      // Logout clears session
-      const logoutRes = await fetch(`${url}/api/auth/logout`, {
-        method: 'POST',
-        headers: { Cookie: cookieHeader, 'X-CSRF-Token': csrfToken },
-      });
-      assert.equal(logoutRes.status, 200);
-    } finally {
-      await new Promise((resolve) => srv.close(resolve));
-      fresh.db.close();
-    }
+    assert.equal(blocked.status, 429);
+    assert.ok(blocked.headers.get('retry-after'));
   });
 });

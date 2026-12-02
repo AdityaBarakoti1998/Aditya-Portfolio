@@ -30,6 +30,17 @@ function getAllowedOrigins(env) {
   );
 }
 
+function isOriginPermitted(candidateOrigin, req, allowedOrigins) {
+  if (allowedOrigins.has(candidateOrigin)) return true;
+  const host = req.get('host');
+  if (!host) return false;
+  try {
+    return new URL(candidateOrigin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 export function createAuthHandlers(env = process.env) {
   const loginFailures = new Map();
   const isProd = env.NODE_ENV === 'production';
@@ -93,7 +104,7 @@ export function createAuthHandlers(env = process.env) {
 
   function verifyCsrf(req, res, next) {
     const origin = req.get('origin');
-    if (origin && !allowedOrigins.has(origin)) {
+    if (origin && !isOriginPermitted(origin, req, allowedOrigins)) {
       return res.status(403).json({ error: 'Blocked cross-origin request' });
     }
 
@@ -101,7 +112,7 @@ export function createAuthHandlers(env = process.env) {
     if (!origin && referer) {
       try {
         const refOrigin = new URL(referer).origin;
-        if (!allowedOrigins.has(refOrigin)) {
+        if (!isOriginPermitted(refOrigin, req, allowedOrigins)) {
           return res.status(403).json({ error: 'Blocked cross-origin referer' });
         }
       } catch {
@@ -169,7 +180,7 @@ export function createAuthHandlers(env = process.env) {
     if (!adminEmail || !adminPasswordHash || !jwtSecret) {
       return res.status(503).json({
         error:
-          'Admin credentials are not configured. Set ADMIN_EMAIL, ADMIN_PASSWORD_HASH, and JWT_SECRET in .env.',
+          'Admin credentials are not configured. Set ADMIN_EMAIL, ADMIN_PASSWORD_HASH, and JWT_SECRET.',
       });
     }
 

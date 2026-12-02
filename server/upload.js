@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import multer from 'multer';
+import { createClient } from '@supabase/supabase-js';
+
+export const STORAGE_BUCKETS = {
+  thumbnails: 'portfolio-thumbnails',
+  screenshots: 'portfolio-screenshots',
+  resume: 'portfolio-resume',
+};
+
+const MANAGED_BUCKET_SET = new Set(Object.values(STORAGE_BUCKETS));
 
 const ALLOWED_IMAGE_MIME = new Map([
   ['image/jpeg', 'jpg'],
@@ -47,17 +54,45 @@ export function isValidSlug(slug) {
   return typeof slug === 'string' && /^[a-z0-9-]+$/.test(slug);
 }
 
-export function createUploadManager(uploadsRootDir) {
-  const uploadsRoot = path.resolve(
-    uploadsRootDir || path.resolve(process.cwd(), 'server/uploads')
-  );
-  const thumbnailsDir = path.join(uploadsRoot, 'thumbnails');
-  const screenshotsDir = path.join(uploadsRoot, 'screenshots');
-  const resumeDir = path.join(uploadsRoot, 'resume');
+export function parseSupabasePublicUrl(publicUrl) {
+  if (typeof publicUrl !== 'string' || !publicUrl.startsWith('http')) {
+    return null;
+  }
+  try {
+    const parsed = new URL(publicUrl);
+    const marker = '/storage/v1/object/public/';
+    const idx = parsed.pathname.indexOf(marker);
+    if (idx === -1) return null;
+    const rest = parsed.pathname.slice(idx + marker.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) return null;
+    const bucket = decodeURIComponent(rest.slice(0, slashIdx));
+    const objectKey = decodeURIComponent(rest.slice(slashIdx + 1));
+    if (!MANAGED_BUCKET_SET.has(bucket) || !objectKey) return null;
+    return { bucket, objectKey };
+  } catch {
+    return null;
+  }
+}
 
-  fs.mkdirSync(thumbnailsDir, { recursive: true });
-  fs.mkdirSync(screenshotsDir, { recursive: true });
-  fs.mkdirSync(resumeDir, { recursive: true });
+export function createUploadManager(options = {}) {
+  const env = options.env || process.env;
+  const supabaseUrl = (options.supabaseUrl || env.SUPABASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const serviceRoleKey = (
+    options.serviceRoleKey ||
+    env.SUPABASE_SERVICE_ROLE_KEY ||
+    ''
+  ).trim();
+
+  const supabase =
+    options.supabaseClient ||
+    (supabaseUrl && serviceRoleKey
+      ? createClient(supabaseUrl, serviceRoleKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        })
+      : null);
 
   const imageUpload = multer({
     storage: multer.memoryStorage(),
@@ -69,19 +104,44 @@ export function createUploadManager(uploadsRootDir) {
     limits: { fileSize: MAX_PDF_BYTES, files: 1 },
   });
 
-  function deleteUploadedUrlIfManaged(publicUrl) {
-    if (typeof publicUrl !== 'string' || !publicUrl.startsWith('/uploads/')) {
-      return;
+  function requireStorageClient() {
+    if (!supabase) {
+      throw Object.assign(
+        new Error(
+          'Supabase Storage is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.'
+        ),
+        { status: 503 }
+      );
     }
-    const relative = publicUrl.replace(/^\/uploads\//, '');
-    const resolved = path.resolve(uploadsRoot, relative);
-    if (!resolved.startsWith(uploadsRoot + path.sep)) return;
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
-    }
+    return supabase;
   }
 
-  function saveValidatedImage(file, subdir, prefix) {
+  async function uploadBufferToBucket(bucket, objectKey, buffer, contentType) {
+    const client = requireStorageClient();
+    const { error } = await client.storage
+      .from(bucket)
+      .upload(objectKey, buffer, {
+        contentType,
+        upsert: true,
+        cacheControl: '3600',
+      });
+    if (error) {
+      throw Object.assign(
+        new Error(`Storage upload failed: ${error.message}`),
+        { status: 502 }
+      );
+    }
+    const { data } = client.storage.from(bucket).getPublicUrl(objectKey);
+    return data.publicUrl;
+  }
+
+  async function deleteUploadedUrlIfManaged(publicUrl) {
+    const parsed = parseSupabasePublicUrl(publicUrl);
+    if (!parsed || !supabase) return;
+    await supabase.storage.from(parsed.bucket).remove([parsed.objectKey]);
+  }
+
+  async function saveValidatedImage(file, category, prefix) {
     if (!file) {
       throw Object.assign(new Error('Image file is required'), { status: 400 });
     }
@@ -100,15 +160,18 @@ export function createUploadManager(uploadsRootDir) {
       );
     }
 
+    const bucket = STORAGE_BUCKETS[category];
+    if (!bucket) {
+      throw Object.assign(new Error('Invalid storage category'), {
+        status: 400,
+      });
+    }
+
     const safeName = `${prefix}-${crypto.randomBytes(6).toString('hex')}.${magicExt}`;
-    const targetDir = path.join(uploadsRoot, subdir);
-    fs.mkdirSync(targetDir, { recursive: true });
-    const targetPath = path.join(targetDir, safeName);
-    fs.writeFileSync(targetPath, file.buffer);
-    return `/uploads/${subdir}/${safeName}`;
+    return uploadBufferToBucket(bucket, safeName, file.buffer, file.mimetype);
   }
 
-  function saveValidatedPdf(file) {
+  async function saveValidatedPdf(file) {
     if (!file) {
       throw Object.assign(new Error('PDF file is required'), { status: 400 });
     }
@@ -125,15 +188,19 @@ export function createUploadManager(uploadsRootDir) {
     }
 
     const safeName = `Aditya_Barakoti_Resume-${crypto.randomBytes(4).toString('hex')}.pdf`;
-    const targetPath = path.join(resumeDir, safeName);
-    fs.writeFileSync(targetPath, file.buffer);
-    return `/uploads/resume/${safeName}`;
+    return uploadBufferToBucket(
+      STORAGE_BUCKETS.resume,
+      safeName,
+      file.buffer,
+      'application/pdf'
+    );
   }
 
   return {
-    uploadsRoot,
+    isConfigured: Boolean(supabase),
     imageUpload,
     pdfUpload,
+    uploadBufferToBucket,
     saveValidatedImage,
     saveValidatedPdf,
     deleteUploadedUrlIfManaged,
